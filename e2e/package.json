@@ -1,0 +1,14 @@
+{
+  "name": "tasks-e2e-cypress",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pruebas End-to-End (E2E) con Cypress para el Gestor de Tareas",
+  "scripts": {
+    "cy:open": "cypress open",
+    "cy:run": "cypress run",
+    "cy:run:create": "cypress run --spec \"cypress/e2e/02-create-task.cy.js\""
+  },
+  "devDependencies": {
+    "cypress": "^13.17.0"
+  }
+}
