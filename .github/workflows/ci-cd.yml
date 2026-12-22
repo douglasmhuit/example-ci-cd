@@ -1,0 +1,211 @@
+name: "CI/CD - Tasks Fullstack (Gitflow: Tests, Build & Deploy)"
+
+on:
+  push:
+    branches:
+      - 'feature/**'
+      - develop
+      - 'release/**'
+      - 'hotfix/**'
+      - main
+  pull_request:
+    branches:
+      - 'feature/**'
+      - develop
+      - 'release/**'
+      - 'hotfix/**'
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test-unit:
+    name: 1. Tests — Unitarias  y Build Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Instalar dependencias del backend
+        working-directory: backend
+        run: npm ci
+
+      - name: Ejecutar pruebas unitarias con validación de cobertura (Jest)
+        working-directory: backend
+        run: >-
+          npm run test:unit -- --coverage
+          --collectCoverageFrom='src/controllers/**/*.js'
+          --collectCoverageFrom='src/services/**/*.js'
+
+      - name: Instalar dependencias del frontend
+        working-directory: frontend
+        run: npm ci
+
+      - name: Validar compilación de producción del frontend
+        working-directory: frontend
+        env:
+          VITE_API_URL: ${{ secrets.TEST_VITE_API_URL }}
+        run: npm run build
+
+  build:
+    name: 3. Build — Empaquetado y Publicación en Docker Hub
+    needs: test-unit
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'push' &&
+      needs.test-unit.result == 'success' &&
+      (
+        github.ref == 'refs/heads/develop' ||
+        startsWith(github.ref, 'refs/heads/release/') ||
+        github.ref == 'refs/heads/main'
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Validar secrets requeridos para Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          missing=0
+          for var in DOCKERHUB_USERNAME DOCKERHUB_TOKEN; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Falta configurar el secret requerido: ${var}"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Calcular etiquetas Docker según la rama Gitflow
+        id: docker_meta
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          short_sha="$(printf '%s' "$GITHUB_SHA" | cut -c1-7)"
+
+          if [ "$GITHUB_REF" = "refs/heads/develop" ]; then
+            tag_list=("dev" "dev-${short_sha}")
+          elif [[ "$GITHUB_REF" == refs/heads/release/* ]]; then
+            raw_name="${GITHUB_REF_NAME#release/}"
+            clean_name="$(printf '%s' "$raw_name" | tr '[:upper:]/' '[:lower:]-' | sed 's/[^a-z0-9._-]/-/g')"
+            tag_list=("rc-${clean_name}")
+          elif [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            tag_list=("latest" "${short_sha}")
+          else
+            echo "::error::Rama no soportada para build de Docker: ${GITHUB_REF}"
+            exit 1
+          fi
+
+          {
+            echo "backend_tags<<EOF"
+            for t in "${tag_list[@]}"; do
+              echo "${DOCKERHUB_USERNAME}/tasks-backend:${t}"
+            done
+            echo "EOF"
+
+            echo "frontend_tags<<EOF"
+            for t in "${tag_list[@]}"; do
+              echo "${DOCKERHUB_USERNAME}/tasks-frontend:${t}"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Etiquetas generadas para ${GITHUB_REF_NAME}: ${tag_list[*]}"
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Iniciar sesión en Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Construir y publicar imagen del Backend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: ${{ steps.docker_meta.outputs.backend_tags }}
+
+      - name: Construir y publicar imagen del Frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: true
+          tags: ${{ steps.docker_meta.outputs.frontend_tags }}
+
+  deploy:
+    name: 4. Deploy — Despliegue en Producción (AWS EC2)
+    needs: build
+    if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validar secrets requeridos para producción (AWS EC2)
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          PROD_DB_USER: ${{ secrets.PROD_DB_USER }}
+          PROD_DB_PASSWORD: ${{ secrets.PROD_DB_PASSWORD }}
+          PROD_DB_NAME: ${{ secrets.PROD_DB_NAME }}
+          AWS_EC2_HOST: ${{ secrets.AWS_EC2_HOST }}
+          AWS_EC2_USER: ${{ secrets.AWS_EC2_USER }}
+          AWS_EC2_SSH_KEY: ${{ secrets.AWS_EC2_SSH_KEY }}
+        run: |
+          missing=0
+          for var in DOCKERHUB_USERNAME PROD_DB_USER PROD_DB_PASSWORD PROD_DB_NAME AWS_EC2_HOST AWS_EC2_USER AWS_EC2_SSH_KEY; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Falta configurar el secret requerido: ${var}"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Desplegar en AWS EC2 por SSH (docker compose)
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          PROD_DB_USER: ${{ secrets.PROD_DB_USER }}
+          PROD_DB_PASSWORD: ${{ secrets.PROD_DB_PASSWORD }}
+          PROD_DB_NAME: ${{ secrets.PROD_DB_NAME }}
+        with:
+          host: ${{ secrets.AWS_EC2_HOST }}
+          username: ${{ secrets.AWS_EC2_USER }}
+          key: ${{ secrets.AWS_EC2_SSH_KEY }}
+          envs: DOCKERHUB_USERNAME,PROD_DB_USER,PROD_DB_PASSWORD,PROD_DB_NAME
+          script: |
+            set -e
+            cd ~/app
+            umask 077
+            printf 'DOCKERHUB_USERNAME=%s\nDB_USER=%s\nDB_PASSWORD=%s\nDB_NAME=%s\n' \
+              "$DOCKERHUB_USERNAME" \
+              "$PROD_DB_USER" \
+              "$PROD_DB_PASSWORD" \
+              "$PROD_DB_NAME" > .env
+            chmod 600 .env
+            echo "Archivo .env actualizado de forma segura."
+            docker compose -f docker-compose.prod.yml pull
+            docker compose -f docker-compose.prod.yml up -d --remove-orphans
+            docker image prune -f
