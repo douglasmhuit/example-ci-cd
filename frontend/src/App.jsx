@@ -160,7 +160,7 @@ function App() {
   return (
     <main className="app-container">
       <header className="app-header">
-        <span className="badge-eyebrow">Fullstack · QA · Docker · AWS EC2</span>
+        <span className="badge-eyebrow">Fullstack · QA · Docker · AWS EC2 Nuevo Cambio</span>
         <h1>Gestor de Tareas</h1>
       </header>
 
